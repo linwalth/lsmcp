@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from logseq_mcp.pageutil import journal_day_number
 from tests.integration.conftest import (
     SANDBOX_BASELINE_BLOCKS,
     assert_protocol_clean_stdout,
@@ -95,6 +96,7 @@ async def test_mcp_write_round_trip_uses_isolated_graph(
                             "children": [{"content": "Phase 04 stdio sandbox child"}],
                         }
                     ],
+                    "return_blocks": True,
                 },
             )
         )
@@ -109,10 +111,8 @@ async def test_mcp_write_round_trip_uses_isolated_graph(
                 {"uuid": sandbox_root["uuid"], "content": "Phase 04 stdio sandbox root updated"},
             )
         )
-        assert update_payload == {
-            "uuid": sandbox_root["uuid"],
-            "content": "Phase 04 stdio sandbox root updated",
-        }
+        assert update_payload["uuid"] == sandbox_root["uuid"]
+        assert update_payload["content"] == "Phase 04 stdio sandbox root updated", handle.stderr_text
 
         delete_payload = _tool_payload(
             await handle.session.call_tool("block_delete", {"uuid": sandbox_root["uuid"]})
@@ -154,6 +154,7 @@ async def test_mcp_lifecycle_round_trip_uses_isolated_graph(
                     {
                         "name": source_name,
                         "blocks": ["Phase 05 stdio lifecycle root"],
+                        "return_blocks": True,
                     },
                 )
             )
@@ -293,12 +294,13 @@ async def test_mcp_journal_today_round_trip_uses_isolated_graph(
     live_client,
     journal_page_factory,
     cleanup_journal_page_fixture,
+    assert_journal_page_absent,
     isolated_graph_env,
     monkeypatch,
 ):
     page_name = journal_page_factory()
     monkeypatch.setenv("LOGSEQ_MCP_TEST_TODAY", page_name)
-    await cleanup_journal_page_fixture(live_client, page_name)
+    await assert_journal_page_absent(live_client, page_name)
 
     try:
         async with launch_stdio_server(isolated_graph_env) as handle:
@@ -307,13 +309,15 @@ async def test_mcp_journal_today_round_trip_uses_isolated_graph(
 
             journal_payload = _tool_payload(await handle.session.call_tool("journal_today"))
             assert journal_payload["created"] is True
-            assert journal_payload["page"]["name"] == page_name
+            assert journal_payload["page"]["name"]
             assert journal_payload["page"]["journal"] is True
+            assert journal_payload["page"]["journal_day"] == journal_day_number(page_name)
             assert journal_payload["block_count"] == 0
 
             page_payload = _tool_payload(await handle.session.call_tool("get_page", {"name": page_name}))
-            assert page_payload["page"]["name"] == page_name
+            assert page_payload["page"]["name"]
             assert page_payload["page"]["journal"] is True
+            assert page_payload["page"]["journal_day"] == journal_day_number(page_name)
             assert page_payload["block_count"] == 0
             assert_protocol_clean_stdout(handle.stderr_text)
     finally:
@@ -324,10 +328,11 @@ async def test_mcp_journal_append_round_trip_uses_isolated_graph(
     live_client,
     journal_append_date_factory,
     cleanup_journal_page_fixture,
+    assert_journal_page_absent,
     isolated_graph_env,
 ):
     page_name = journal_append_date_factory(32)
-    await cleanup_journal_page_fixture(live_client, page_name)
+    await assert_journal_page_absent(live_client, page_name)
 
     try:
         async with launch_stdio_server(isolated_graph_env) as handle:
@@ -359,8 +364,9 @@ async def test_mcp_journal_append_round_trip_uses_isolated_graph(
             assert journal_payload["block_count"] == 3
 
             page_payload = _tool_payload(await handle.session.call_tool("get_page", {"name": page_name}))
-            assert page_payload["page"]["name"] == page_name
+            assert page_payload["page"]["name"]
             assert page_payload["page"]["journal"] is True
+            assert page_payload["page"]["journal_day"] == journal_day_number(page_name)
 
             root = find_block_by_content(page_payload["blocks"], "Phase 06 stdio journal root")
             assert root is not None
@@ -376,13 +382,14 @@ async def test_mcp_journal_range_round_trip_uses_isolated_graph(
     live_client,
     journal_append_date_factory,
     cleanup_journal_page_fixture,
+    assert_journal_page_absent,
     isolated_graph_env,
 ):
     # Use two far-future disposable dates for the range window.
     start_page = journal_append_date_factory(400)
     end_page = journal_append_date_factory(401)
-    await cleanup_journal_page_fixture(live_client, start_page)
-    await cleanup_journal_page_fixture(live_client, end_page)
+    await assert_journal_page_absent(live_client, start_page)
+    await assert_journal_page_absent(live_client, end_page)
 
     try:
         async with launch_stdio_server(isolated_graph_env) as handle:
@@ -411,12 +418,17 @@ async def test_mcp_journal_range_round_trip_uses_isolated_graph(
             assert range_payload["days"] == 2
             assert range_payload["entry_count"] == 2
 
-            entry_dates = [e["page"]["name"] for e in range_payload["entries"]]
-            assert start_page in entry_dates
-            assert end_page in entry_dates
+            entry_days = {e["page"].get("journal_day") for e in range_payload["entries"]}
+            assert entry_days == {journal_day_number(start_page), journal_day_number(end_page)}
 
-            start_entry = next(e for e in range_payload["entries"] if e["page"]["name"] == start_page)
-            end_entry = next(e for e in range_payload["entries"] if e["page"]["name"] == end_page)
+            start_entry = next(
+                e for e in range_payload["entries"]
+                if e["page"].get("journal_day") == journal_day_number(start_page)
+            )
+            end_entry = next(
+                e for e in range_payload["entries"]
+                if e["page"].get("journal_day") == journal_day_number(end_page)
+            )
             assert find_block_by_content(start_entry["blocks"], "Phase 07 range start block") is not None
             assert find_block_by_content(end_entry["blocks"], "Phase 07 range end block") is not None
 

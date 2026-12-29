@@ -19,21 +19,19 @@ import json
 import logging
 import re
 from collections import Counter, deque
-from difflib import SequenceMatcher
 from typing import Annotated
 
 from mcp import McpError
 from mcp.server.fastmcp import Context
 from mcp.types import ErrorData, INTERNAL_ERROR
-from pydantic import Field
+from pydantic import BeforeValidator, Field
 
+from logseq_mcp.argutil import coerce_json_list, coerce_json_value, default_on_none
+from logseq_mcp.pageutil import is_system_page as _is_system_page, search_rank as _search_rank
 from logseq_mcp.server import AppContext, mcp, ANNOT_READ_ONLY
-from logseq_mcp.types import BlockEntity, PageEntity
+from logseq_mcp.types import BlockEntity, PageEntity, display_name
 
 logger = logging.getLogger(__name__)
-
-
-_PLACEHOLDER_RE = re.compile(r"%(\d+)")
 
 
 def _edn_literal(value: object) -> str:
@@ -57,25 +55,55 @@ def _edn_literal(value: object) -> str:
 def _interpolate(datalog: str, inputs: list) -> str:
     """Replace `%1`, `%2`, ... placeholders in `datalog` with edn-literal inputs.
 
+    Placeholders inside string literals and EDN comments are copied verbatim.
     Raises McpError if a referenced placeholder has no corresponding input or
     vice versa.
     """
-    indices_seen: set[int] = set()
-
-    def repl(match: re.Match) -> str:
-        idx = int(match.group(1))
-        if idx < 1 or idx > len(inputs):
-            raise McpError(
-                ErrorData(
-                    code=INTERNAL_ERROR,
-                    message=f"placeholder %{idx} out of range (have {len(inputs)} input(s))",
-                )
-            )
-        indices_seen.add(idx)
-        return _edn_literal(inputs[idx - 1])
-
-    interpolated = _PLACEHOLDER_RE.sub(repl, datalog)
-    unused = [i + 1 for i in range(len(inputs)) if (i + 1) not in indices_seen]
+    seen: set[int] = set()
+    out: list[str] = []
+    i = 0
+    length = len(datalog)
+    while i < length:
+        ch = datalog[i]
+        if ch == '"':
+            out.append(ch)
+            i += 1
+            while i < length:
+                c = datalog[i]
+                out.append(c)
+                i += 1
+                if c == "\\" and i < length:
+                    out.append(datalog[i])
+                    i += 1
+                elif c == '"':
+                    break
+            continue
+        if ch == ";":
+            while i < length:
+                c = datalog[i]
+                out.append(c)
+                i += 1
+                if c == "\n":
+                    break
+            continue
+        if ch == "%":
+            match = re.match(r"%(\d+)", datalog[i:])
+            if match:
+                idx = int(match.group(1))
+                if idx < 1 or idx > len(inputs):
+                    raise McpError(
+                        ErrorData(
+                            code=INTERNAL_ERROR,
+                            message=f"placeholder %{idx} out of range (have {len(inputs)} input(s))",
+                        )
+                    )
+                seen.add(idx)
+                out.append(_edn_literal(inputs[idx - 1]))
+                i += len(match.group(0))
+                continue
+        out.append(ch)
+        i += 1
+    unused = [k + 1 for k in range(len(inputs)) if (k + 1) not in seen]
     if unused:
         raise McpError(
             ErrorData(
@@ -83,14 +111,14 @@ def _interpolate(datalog: str, inputs: list) -> str:
                 message=f"inputs at positions {unused} were not referenced by any %N placeholder",
             )
         )
-    return interpolated
+    return "".join(out)
 
 
 @mcp.tool(annotations=ANNOT_READ_ONLY)
 async def query(
     ctx: Context,
     datalog: Annotated[str, Field(description="Datalog query string (Logseq advanced-query edn syntax). Inline caller values via %1,%2,... placeholders (do NOT use :in $ — HTTP API won't bind it).")],
-    inputs: Annotated[list | None, Field(description="Values for %1,%2,... placeholders, in order. Each is substituted as a quoted edn literal. Null/omit for unparameterised queries.")] = None,
+    inputs: Annotated[list | None, BeforeValidator(coerce_json_list), Field(description="Values for %1,%2,... placeholders, in order. Each is substituted as a quoted edn literal. Null/omit for unparameterised queries.")] = None,
 ) -> str:
     """Run a Datalog query against Logseq's indexed Datascript DB.
 
@@ -125,7 +153,8 @@ async def query(
     if not stripped:
         raise McpError(ErrorData(code=INTERNAL_ERROR, message="datalog query must be a non-empty string"))
 
-    args_list = list(inputs) if inputs else []
+    coerced_inputs = coerce_json_value(inputs)
+    args_list = list(coerced_inputs) if isinstance(coerced_inputs, list) else []
     final_query = _interpolate(stripped, args_list) if args_list else stripped
 
     logger.info("query: datalog(%d chars) inputs=%d", len(final_query), len(args_list))
@@ -145,19 +174,28 @@ async def query(
     return json.dumps(result, default=str)
 
 
-async def _id_to_name_map(client) -> dict[int, str]:
-    """Cached helper: Logseq page id -> display name, from getAllPages."""
-    raw = await client._call("logseq.Editor.getAllPages")
-    pages_raw = raw if isinstance(raw, list) else []
-    mapping: dict[int, str] = {}
-    for page_raw in pages_raw:
-        try:
-            page = PageEntity.model_validate(page_raw)
-        except Exception:
+async def _query_blocks(client, text: str, limit: int, full: bool) -> dict:
+    raw = await client._call("logseq.Editor.search", text, {"limit": limit})
+    if not isinstance(raw, dict):
+        return {"query": text, "blocks": [], "count": 0}
+    blocks_raw = raw.get("blocks", []) or []
+    id_map = await client.id_to_name_map()
+    out = []
+    for block in blocks_raw:
+        if not isinstance(block, dict):
             continue
-        if page.id and page.name:
-            mapping[page.id] = page.display_name or page.name
-    return mapping
+        uid = block.get("block/uuid") or block.get("uuid") or ""
+        content = block.get("block/content") or block.get("content") or ""
+        page_id = block.get("block/page")
+        if isinstance(page_id, dict):
+            page_id = page_id.get("id")
+        page_name = id_map.get(page_id, "") if isinstance(page_id, int) else ""
+        out.append({
+            "uuid": uid,
+            "page": page_name,
+            "content": content if full else _truncate(content or "", 200),
+        })
+    return {"query": text, "blocks": out, "count": len(out)}
 
 
 @mcp.tool(annotations=ANNOT_READ_ONLY)
@@ -238,7 +276,7 @@ def _flatten_outline(blocks: list[BlockEntity], depth: int = 0, max_chars: int =
 async def page_outline(
     ctx: Context,
     name: Annotated[str, Field(description="Page name (natural casing).")],
-    max_chars: Annotated[int, Field(description="Truncate each block's content preview to this many chars (default 140).")] = 140,
+    max_chars: Annotated[int, default_on_none(140), Field(description="Truncate each block's content preview to this many chars (default 140).")] = 140,
 ) -> str:
     """Return a FLAT outline skeleton of a page — block uuids with indented depth
     and TRUNCATED content, no nested children payloads.
@@ -276,8 +314,8 @@ async def page_outline(
 async def expand_references(
     ctx: Context,
     name: Annotated[str, Field(description="Starting page name (natural casing). Expansion begins here at distance 0.")],
-    hops: Annotated[int, Field(description="BFS radius (default 1). 1 = direct backlinks, 2 = backlinks of backlinks, etc.")] = 1,
-    max_pages: Annotated[int, Field(description="Hard cap on total reached pages to avoid runaway expansion on hubs (default 50).")] = 50,
+    hops: Annotated[int, default_on_none(1), Field(description="BFS radius (default 1). 1 = direct backlinks, 2 = backlinks of backlinks, etc.")] = 1,
+    max_pages: Annotated[int, default_on_none(50), Field(description="Hard cap on total reached pages to avoid runaway expansion on hubs (default 50).")] = 50,
 ) -> str:
     """Expand the BACKLINK neighbourhood around a page by up to `hops` BFS levels.
 
@@ -397,7 +435,7 @@ async def forward_links(
     if not ref_ids:
         return json.dumps({"page": name, "links": [], "count": 0})
 
-    id_map = await _id_to_name_map(client)
+    id_map = await client.id_to_name_map()
     links: list[str] = []
     for rid in sorted(ref_ids):
         nm = id_map.get(rid)
@@ -411,7 +449,8 @@ async def forward_links(
 async def search_blocks(
     ctx: Context,
     query_text: Annotated[str, Field(description="Full-text search term matched against block CONTENTS (not page names). e.g. 'drache', 'AC 16'.")],
-    limit: Annotated[int, Field(description="Max matching blocks to return (default 20).")] = 20,
+    limit: Annotated[int, default_on_none(20), Field(description="Max matching blocks to return (default 20; values < 1 fall back to 20).")] = 20,
+    full: Annotated[bool, default_on_none(False), Field(description="If true, return untruncated block content (default false: truncated to 200 chars).")] = False,
 ) -> str:
     """Full-text SEARCH over BLOCK CONTENTS via Logseq's indexed search.
 
@@ -420,7 +459,8 @@ async def search_blocks(
     "AC 16", a spell name) without loading every page. Returns matching blocks
     with their uuid, truncated content, and the PAGE NAME that contains them
     (resolved from the cached page listing; the raw API returns only an opaque
-    page id). `limit` caps results (default 20).
+    page id). `limit` caps results (default 20); pass `full=True` for untruncated
+    content.
     """
     app_ctx: AppContext = ctx.request_context.lifespan_context
     client = app_ctx.client
@@ -428,37 +468,76 @@ async def search_blocks(
     stripped = (query_text or "").strip()
     if not stripped:
         raise McpError(ErrorData(code=INTERNAL_ERROR, message="query must be a non-empty string"))
-    if limit < 1:
+    if limit is None or limit < 1:
         limit = 20
 
-    logger.info("search_blocks: %r limit=%d", stripped, limit)
+    logger.info("search_blocks: %r limit=%d full=%s", stripped, limit, full)
 
-    raw = await client._call("logseq.Editor.search", stripped, {"limit": limit})
-    if not isinstance(raw, dict):
-        return json.dumps({"query": stripped, "blocks": [], "count": 0})
+    return json.dumps(await _query_blocks(client, stripped, limit, bool(full)))
 
-    blocks_raw = raw.get("blocks", []) or []
-    id_map = await _id_to_name_map(client)
 
-    out = []
-    for b in blocks_raw:
-        if not isinstance(b, dict):
+@mcp.tool(annotations=ANNOT_READ_ONLY)
+async def search(
+    ctx: Context,
+    query: Annotated[str, Field(description="Search text, matched against page names and block contents.")],
+    limit: Annotated[int, default_on_none(20), Field(description="Max results per section (pages and blocks). Default 20; 0 = all pages / up to 100 blocks.")] = 20,
+    include_content: Annotated[bool, default_on_none(True), Field(description="If true (default), also search block contents via Logseq full-text search.")] = True,
+    full: Annotated[bool, default_on_none(False), Field(description="If true, untruncated block content (default false: 200 chars).")] = False,
+    include_system: Annotated[bool, default_on_none(False), Field(description="If true, include system/import pages in page results. Default false.")] = False,
+) -> str:
+    """Unified search across page NAMES and BLOCK CONTENTS in one call.
+
+    Returns ranked page name matches plus full-text block matches with their
+    containing page. Use this instead of search_pages + search_blocks separately.
+    """
+    app_ctx: AppContext = ctx.request_context.lifespan_context
+    client = app_ctx.client
+
+    text = (query or "").strip()
+    if not text:
+        raise McpError(ErrorData(code=INTERNAL_ERROR, message="query must be a non-empty string"))
+    query_cf = text.lower()
+
+    lim = 20 if limit is None else limit
+    logger.info("search: %r limit=%d", text, lim)
+
+    raw = await client._call("logseq.Editor.getAllPages")
+    pages_raw = raw if isinstance(raw, list) else []
+    matches: list[PageEntity] = []
+    for page_raw in pages_raw:
+        try:
+            page = PageEntity.model_validate(page_raw)
+        except Exception:
             continue
-        uid = b.get("block/uuid") or b.get("uuid") or ""
-        content = b.get("block/content") or b.get("content") or ""
-        page_id = b.get("block/page")
-        if isinstance(page_id, dict):
-            page_id = page_id.get("id")
-        page_name = id_map.get(page_id, "") if isinstance(page_id, int) else ""
-        out.append(
-            {
-                "uuid": uid,
-                "page": page_name,
-                "content": _truncate(content, 200),
-            }
-        )
+        if not page.name or page.journal:
+            continue
+        if not include_system and _is_system_page(page.name):
+            continue
+        haystack = (page.name + "\n" + (display_name(page) or "")).lower()
+        if query_cf in haystack:
+            matches.append(page)
 
-    return json.dumps({"query": stripped, "blocks": out, "count": len(out)})
+    matches.sort(key=lambda page: _search_rank(page, query_cf))
+    limited = matches[:lim] if lim > 0 else matches
+    pages_out = [{"name": display_name(page), "journal": page.journal} for page in limited]
+
+    blocks_out: list[dict] = []
+    block_count = 0
+    if include_content is None:
+        include_content = True
+    if include_content:
+        result = await _query_blocks(client, text, lim if lim > 0 else 100, bool(full))
+        blocks_out = result["blocks"]
+        block_count = result["count"]
+
+    return json.dumps({
+        "query": text,
+        "pages": pages_out,
+        "page_count": len(pages_out),
+        "total_matching_pages": len(matches),
+        "blocks": blocks_out,
+        "block_count": block_count,
+    })
 
 
 @mcp.tool(annotations=ANNOT_READ_ONLY)
@@ -585,6 +664,10 @@ async def cross_reference(
 
 
 _BLUEPRINT_NAMESPACE = "blaupausen"
+
+
+class _SimilarityBudgetExceeded(Exception):
+    pass
 
 
 @mcp.tool(annotations=ANNOT_READ_ONLY)
@@ -723,21 +806,46 @@ _NAMESPACE_MAP = {
 }
 
 
+_WORLDBUILDING_MARKERS = ("blaupausen/", "schauplätze", "kreaturen", "götter und höhere wesen")
+
+
+async def _is_worldbuilding_graph(client) -> bool:
+    raw = await client._call("logseq.Editor.getAllPages")
+    pages_raw = raw if isinstance(raw, list) else []
+    for page_raw in pages_raw:
+        try:
+            page = PageEntity.model_validate(page_raw)
+        except Exception:
+            continue
+        name = (page.name or "").lower()
+        if any(name.startswith(marker) for marker in _WORLDBUILDING_MARKERS):
+            return True
+    return False
+
+
 @mcp.tool(annotations=ANNOT_READ_ONLY)
 async def get_conventions(ctx: Context) -> str:
     """Return the graph's WRITING CONVENTIONS as structured JSON.
 
-    Covers typography (no em-dashes, ASCII quotes, real umlauts, no CJK), structure
-    (bullet style, heading rules, no title-heading, no block-IDs), link syntax
-    ([[Namespace/Page]], existing-only, no pipe-aliases, correct alias syntax),
-    game-design rules (no quest tags, ley-is-not-a-resource, fantastic realism,
-    metropolregion naming), and the statblock schema (mandatory/optional fields,
-    no basismod, art label, dungeon indentation). Call this BEFORE writing any
-    narrative content via block_append, block_prepend, block_update,
-    journal_append, or page_create.
+    Worldbuilding graphs get the full conventions (typography, structure, links,
+    game-design rules, statblock schema). Other graphs get a generic profile note.
+    Call this BEFORE writing any narrative content via block_append,
+    block_prepend, block_update, journal_append, or page_create.
     """
+    app_ctx: AppContext = ctx.request_context.lifespan_context
+    client = app_ctx.client
+
     logger.info("get_conventions")
-    return json.dumps(_CONVENTIONS, ensure_ascii=False)
+    if not await _is_worldbuilding_graph(client):
+        return json.dumps({
+            "profile": "generic",
+            "note": (
+                "No graph-specific writing conventions configured for this graph. "
+                "Generic checks (dead links, em/en dashes, smart quotes, CJK, bullet "
+                "prefixes, indented headings) still apply via validate_page."
+            ),
+        }, ensure_ascii=False)
+    return json.dumps({"profile": "worldbuilding", **_CONVENTIONS}, ensure_ascii=False)
 
 
 @mcp.tool(annotations=ANNOT_READ_ONLY)
@@ -783,11 +891,9 @@ async def get_namespace_map(ctx: Context) -> str:
             sub_key = parts[1] if len(parts) == 2 else parts[1]
             sub_counts.setdefault(top, Counter())[sub_key] += 1
 
-    # Build merged result.
+    # Build merged result (existing namespaces only, per node parity).
     result: dict[str, dict] = {}
-    all_namespaces = set(top_counts.keys()) | set(_NAMESPACE_MAP.keys())
-
-    for ns in sorted(all_namespaces):
+    for ns in sorted(top_counts.keys()):
         purpose = _NAMESPACE_MAP.get(ns)
         entry: dict = {
             "page_count": top_counts.get(ns, 0),
@@ -1000,7 +1106,7 @@ async def validate_page(
 @mcp.tool(annotations=ANNOT_READ_ONLY)
 async def orphan_report(
     ctx: Context,
-    limit: Annotated[int, Field(description="Max orphan pages to return (0=all). Default 100.")] = 100,
+    limit: Annotated[int, default_on_none(100), Field(description="Max orphan pages to return (0=all). Default 100.")] = 100,
 ) -> str:
     """Report pages with ZERO incoming backlinks, classified by orphan policy.
 
@@ -1063,17 +1169,15 @@ async def orphan_report(
 @mcp.tool(annotations=ANNOT_READ_ONLY)
 async def similar_pages(
     ctx: Context,
-    threshold: Annotated[float, Field(description="Similarity ratio threshold 0-1 (default 0.85). Higher = stricter match.")] = 0.85,
-    limit: Annotated[int, Field(description="Max pairs to return (0=all). Default 50.")] = 50,
+    threshold: Annotated[float, default_on_none(0.85), Field(description="Similarity ratio threshold 0-1 (default 0.85). Higher = stricter match.")] = 0.85,
+    limit: Annotated[int, default_on_none(50), Field(description="Max pairs to return (0=all). Default 50.")] = 50,
 ) -> str:
     """Find near-duplicate page names via fuzzy string matching.
 
-    Compares all non-journal page names pairwise using difflib similarity ratio.
-    Catches casing-induced duplicates ('items/sword' vs 'Items/Sword'),
-    spelling variants, and accidental near-collisions. Returns pairs with their
-    similarity score. Call this after bulk imports or when suspecting duplicate
-    pages. Threshold 0.85 is strict enough to catch typos but loose enough for
-    meaningful near-misses.
+    Compares non-journal page names pairwise using Ratcliff-Obershelp similarity
+    ratio. Catches casing-induced duplicates, spelling variants and near
+    collisions. Returns pairs with similarity, scanned count and truncation flag.
+    Call this after bulk imports or when suspecting duplicate pages.
     """
     app_ctx: AppContext = ctx.request_context.lifespan_context
     client = app_ctx.client
@@ -1085,34 +1189,87 @@ async def similar_pages(
 
     all_pages_raw = await client._call("logseq.Editor.getAllPages")
     if not isinstance(all_pages_raw, list):
-        return json.dumps({"pairs": [], "count": 0})
+        return json.dumps({"pairs": [], "count": 0, "scanned": 0, "truncated": False})
 
     names: list[str] = []
     for p in all_pages_raw:
         try:
             page = PageEntity.model_validate(p)
             if page.name and not page.journal:
-                names.append(page.display_name or page.name)
+                names.append(display_name(page) or page.name)
         except Exception:
             continue
 
+    # O(n^2) fuzzy comparison with a cell budget: a large graph cannot hang the call.
+    max_scan = 1500
+    names_sorted = sorted(names, key=str.lower)[:max_scan]
+    lowered = [n.lower() for n in names_sorted]
+    truncated = len(names) > max_scan
+    budget = {"cells": 0, "limit": 25_000_000}
+    budget_exceeded = False
+
+    def ratcliff_matches(a: str, b: str) -> int:
+        if not a or not b:
+            return 0
+        dp = [[0] * (len(b) + 1) for _ in range(len(a) + 1)]
+        best = 0
+        best_i = 0
+        best_j = 0
+        for i in range(1, len(a) + 1):
+            budget["cells"] += len(b)
+            if budget["cells"] > budget["limit"]:
+                raise _SimilarityBudgetExceeded()
+            for j in range(1, len(b) + 1):
+                if a[i - 1] == b[j - 1]:
+                    dp[i][j] = dp[i - 1][j - 1] + 1
+                    if dp[i][j] > best:
+                        best = dp[i][j]
+                        best_i = i
+                        best_j = j
+        if best == 0:
+            return 0
+        return (
+            best
+            + ratcliff_matches(a[: best_i - best], b[: best_j - best])
+            + ratcliff_matches(a[best_i:], b[best_j:])
+        )
+
+    def sequence_ratio(a: str, b: str) -> float:
+        total = len(a) + len(b)
+        if total == 0:
+            return 1.0
+        return (2 * ratcliff_matches(a, b)) / total
+
     pairs: list[dict] = []
-    names_sorted = sorted(names, key=str.lower)
     n = len(names_sorted)
+    lim = 50 if limit is None else limit
     for i in range(n):
         for j in range(i + 1, n):
-            ratio = SequenceMatcher(None, names_sorted[i].lower(), names_sorted[j].lower()).ratio()
+            len_a = len(lowered[i])
+            len_b = len(lowered[j])
+            if (2 * min(len_a, len_b)) / (len_a + len_b) < threshold:
+                continue
+            try:
+                ratio = sequence_ratio(lowered[i], lowered[j])
+            except _SimilarityBudgetExceeded:
+                budget_exceeded = True
+                break
             if ratio >= threshold and ratio < 1.0:
                 pairs.append({
                     "a": names_sorted[i],
                     "b": names_sorted[j],
                     "similarity": round(ratio, 3),
                 })
-        if limit > 0 and len(pairs) >= limit:
+        if budget_exceeded or (lim > 0 and len(pairs) >= lim):
             break
+    if budget_exceeded:
+        truncated = True
 
     pairs.sort(key=lambda p: p["similarity"], reverse=True)
-    if limit > 0:
-        pairs = pairs[:limit]
-
-    return json.dumps({"pairs": pairs, "count": len(pairs)}, ensure_ascii=False)
+    out = pairs[:lim] if lim > 0 else pairs
+    return json.dumps({
+        "pairs": out,
+        "count": len(out),
+        "scanned": len(names_sorted),
+        "truncated": truncated,
+    }, ensure_ascii=False)

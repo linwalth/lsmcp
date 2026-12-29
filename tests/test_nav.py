@@ -16,6 +16,16 @@ def _make_ctx(fake_call):
 
     mock_client = AsyncMock()
     mock_client._call = fake_call
+
+    async def _id_to_name_map():
+        raw = await fake_call("logseq.Editor.getAllPages")
+        mapping = {}
+        for page in raw if isinstance(raw, list) else []:
+            if isinstance(page, dict) and isinstance(page.get("id"), int) and page.get("name"):
+                mapping[page["id"]] = page.get("original-name") or page["name"]
+        return mapping
+
+    mock_client.id_to_name_map = _id_to_name_map
     mock_ctx = AsyncMock()
     mock_ctx.request_context.lifespan_context = AppContext(client=mock_client)
     return mock_ctx
@@ -466,8 +476,14 @@ async def test_get_blueprint_empty_category_rejected(token_env):
 
 async def test_get_conventions_returns_structured_json(token_env):
     from logseq_mcp.tools.nav import get_conventions
-    ctx = _make_ctx(AsyncMock())
+
+    async def fake_call(method, *args):
+        assert method == "logseq.Editor.getAllPages"
+        return [{"id": 1, "uuid": "p1", "name": "blaupausen/items", "journal?": False}]
+
+    ctx = _make_ctx(fake_call)
     out = json.loads(await get_conventions(ctx))
+    assert out["profile"] == "worldbuilding"
     assert "typography" in out
     assert "structure" in out
     assert "links" in out
@@ -478,9 +494,27 @@ async def test_get_conventions_returns_structured_json(token_env):
     assert "bullet" in out["structure"]["no_bullet_prefix"].lower()
 
 
+async def test_get_conventions_generic_profile_for_non_worldbuilding_graph(token_env):
+    from logseq_mcp.tools.nav import get_conventions
+
+    async def fake_call(method, *args):
+        assert method == "logseq.Editor.getAllPages"
+        return [{"id": 1, "uuid": "p1", "name": "notes/foo", "journal?": False}]
+
+    ctx = _make_ctx(fake_call)
+    out = json.loads(await get_conventions(ctx))
+    assert out["profile"] == "generic"
+    assert "typography" not in out
+    assert "note" in out
+
+
 async def test_get_conventions_has_no_encoding_section(token_env):
     from logseq_mcp.tools.nav import get_conventions
-    ctx = _make_ctx(AsyncMock())
+
+    async def fake_call(method, *args):
+        return [{"id": 1, "uuid": "p1", "name": "kreaturen/x", "journal?": False}]
+
+    ctx = _make_ctx(fake_call)
     out = json.loads(await get_conventions(ctx))
     assert "encoding" not in out
     assert "filename" not in out
@@ -508,16 +542,12 @@ async def test_get_namespace_map_returns_structure(token_env):
     assert "schauplätze" in out
     assert "kreaturen" in out
     assert "items" in out
-    assert "quests" in out  # in static map, not live -> page_count 0
+    assert "quests" not in out  # existing namespaces only (node parity)
 
     # live counts
     assert out["schauplätze"]["page_count"] == 2
     assert out["kreaturen"]["page_count"] == 1
     assert out["items"]["page_count"] == 2
-
-    # static-only namespace has page_count 0
-    assert out["quests"]["page_count"] == 0
-    assert out["quests"]["expected"] is True
 
     # sub-namespaces discovered live
     spl_subs = {s["name"]: s["page_count"] for s in out["schauplätze"]["sub_namespaces"]}
@@ -529,7 +559,6 @@ async def test_get_namespace_map_returns_structure(token_env):
 
     # purpose carried from static map
     assert out["items"]["purpose"] is not None
-    assert out["quests"]["purpose"] is not None
 
 
 async def test_get_namespace_map_flags_adhoc_namespaces(token_env):
@@ -860,3 +889,69 @@ async def test_similar_pages_threshold_validation(token_env):
     ctx = _make_ctx(AsyncMock())
     with pytest.raises(McpError):
         await similar_pages(ctx, threshold=1.5)
+
+
+def test_interpolate_skips_placeholders_in_strings_and_comments():
+    from logseq_mcp.tools.nav import _interpolate
+
+    query = '[:find ?x :where [?x :block/content "%1 literal"] ; %2 comment\n [?x :block/name %1]]'
+    out = _interpolate(query, ["page/name"])
+    assert '"%1 literal"' in out
+    assert "; %2 comment" in out
+    assert ':block/name "page/name"' in out
+
+
+async def test_search_blocks_full_returns_untruncated_content(token_env):
+    from logseq_mcp.tools.nav import search_blocks
+
+    long_content = "a" * 300
+    search_resp = {"blocks": [{"block/uuid": "b1", "block/content": long_content, "block/page": 5}]}
+    pages = [{"id": 5, "uuid": "p5", "name": "alpha", "original-name": "Alpha"}]
+
+    async def fake_call(method, *args):
+        if method == "logseq.Editor.search":
+            return search_resp
+        if method == "logseq.Editor.getAllPages":
+            return pages
+        raise AssertionError(method)
+
+    ctx = _make_ctx(fake_call)
+    truncated = json.loads(await search_blocks(ctx, "a"))
+    assert len(truncated["blocks"][0]["content"]) == 200
+    full = json.loads(await search_blocks(ctx, "a", full=True))
+    assert len(full["blocks"][0]["content"]) == 300
+
+
+async def test_unified_search_returns_pages_and_blocks(token_env):
+    from logseq_mcp.tools.nav import search
+
+    pages = [
+        {"id": 1, "uuid": "p1", "name": "world/dragon", "original-name": "World/Dragon", "journal?": False},
+        {"id": 2, "uuid": "p2", "name": "contents", "original-name": "Contents", "journal?": False},
+        {"id": 3, "uuid": "p3", "name": "daily dragon", "original-name": "Daily Dragon", "journal?": True},
+    ]
+    search_resp = {"blocks": [{"block/uuid": "b1", "block/content": "dragon lore", "block/page": 1}]}
+
+    async def fake_call(method, *args):
+        if method == "logseq.Editor.getAllPages":
+            return pages
+        if method == "logseq.Editor.search":
+            assert args[0] == "dragon"
+            return search_resp
+        raise AssertionError(method)
+
+    ctx = _make_ctx(fake_call)
+    out = json.loads(await search(ctx, "dragon"))
+    assert [p["name"] for p in out["pages"]] == ["World/Dragon"]
+    assert out["total_matching_pages"] == 1
+    assert out["blocks"] == [{"uuid": "b1", "page": "World/Dragon", "content": "dragon lore"}]
+    assert out["block_count"] == 1
+
+    pages_only = json.loads(await search(ctx, "dragon", include_content=False))
+    assert pages_only["blocks"] == []
+    assert pages_only["block_count"] == 0
+
+    no_content = json.loads(await search(ctx, "contents", include_content=False))
+    assert no_content["pages"] == []
+    system = json.loads(await search(ctx, "contents", include_content=False, include_system=True))
+    assert [p["name"] for p in system["pages"]] == ["Contents"]

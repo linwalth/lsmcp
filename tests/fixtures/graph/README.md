@@ -1,81 +1,25 @@
-# Phase 4 Isolated Logseq Graph
+# Live integration fixtures
 
-These fixtures are only for live integration runs against a disposable Logseq graph.
+These markdown fixtures are used by live integration tests. Tests no longer require a pre-seeded graph: every test run provisions its own unique Logseq namespace (`lsmcp-it-<timestamp>-<rand>`) from these files via the Logseq HTTP API and deletes every page in that namespace afterwards.
 
-## Required Graph
+## Requirements
 
-- Graph name: `logseq-test-graph`
-- Override only if needed: `export LOGSEQ_TEST_GRAPH_NAME="your-graph-name"`
-- Daily-driver graphs are forbidden targets for this test selection.
+- Logseq running with the HTTP API enabled.
+- `LOGSEQ_API_TOKEN` exported in the shell.
+- Any active graph works. The run namespace is checked to be absent first and the test fails if it already exists instead of reusing or overwriting it.
 
-## Required Pages
+Optional lock: export `LOGSEQ_TEST_GRAPH_NAME="<name>"` to make tests fail when a different graph is active.
 
-- `tests/fixtures/graph/pages/parity-page.md` must exist in Logseq as `Phase 04 Parity Fixture`
-- `tests/fixtures/graph/pages/write-sandbox.md` must exist in Logseq as `Phase 04 Write Sandbox`
+## Fixture pages
 
-The parity page is a deterministic nested tree for Phase 4 parity checks. The write sandbox is the only approved target for append, update, and delete verification.
+- `pages/parity-page.md` is seeded as `<run-namespace>/Phase 04 Parity Fixture` and checked for duplicate UUIDs and expected nesting.
+- `pages/write-sandbox.md` is seeded as `<run-namespace>/Phase 04 Write Sandbox` as the only write target.
 
-## Setup
+Journal tests create a few future-dated journal pages. They refuse to overwrite an existing journal page and delete only the pages created by the test.
 
-1. Create or open a disposable graph directory named `logseq-test-graph`.
-2. Copy the fixture markdown files into that graph's `pages/` directory.
-3. Open Logseq and switch the active graph to `logseq-test-graph`.
-4. Generate or copy the API token from Logseq, then export it:
+## Run
 
 ```bash
 export LOGSEQ_API_TOKEN="..."
-export LOGSEQ_API_URL="http://127.0.0.1:12315"
-export LOGSEQ_TEST_GRAPH_NAME="logseq-test-graph"
+uv run pytest tests/integration/test_live_graph.py tests/integration/test_mcp_stdio.py -x -q -m integration
 ```
-
-5. Run only the explicit integration selection you want. Example:
-
-```bash
-uv run pytest tests/integration/test_live_graph.py -m integration -q
-```
-
-## Graphthulhu Parity Prerequisite
-
-Phase 4 parity verification uses the shared workspace MCP config and selects the `graphthulhu` server entry by name.
-
-1. Confirm the workspace config exists at `~/Workspace/.mcp.json`.
-2. Confirm it contains both `logseq-mcp` and `graphthulhu` entries under `mcpServers`.
-3. Override only if needed:
-
-```bash
-export WORKSPACE_MCP_CONFIG="$HOME/Workspace/.mcp.json"
-export GRAPHTHULHU_MCP_SERVER="graphthulhu"
-```
-
-4. Keep graphthulhu available until the parity test passes:
-
-```bash
-source ~/Workspace/.env
-uv run pytest tests/integration/test_graphthulhu_parity.py -x -q -m integration
-```
-
-The parity tests compare `get_page` on `Phase 04 Parity Fixture` from both servers, require zero duplicate UUIDs from `logseq-mcp`, preserve the expected child nesting, and assert that `logseq-mcp` returns equal-or-fewer blocks than graphthulhu.
-
-## Workspace MCP Side-By-Side Validation Runbook
-
-Run this only after the parity selection passes and while graphthulhu remains available as fallback.
-
-1. Confirm the active workspace MCP config still contains both `logseq-mcp` and `graphthulhu`:
-
-2. Reload MCP connections in the client you are validating if the config changed recently.
-3. Run the isolated-graph smoke test explicitly against `logseq-mcp` on `logseq-test-graph`:
-   - `health`
-   - `get_page` for `Phase 04 Parity Fixture`
-   - `list_pages`
-   - one safe sandbox write on `Phase 04 Write Sandbox`
-4. Switch Logseq back to the real daily-driver graph and run a read-only smoke test explicitly against `logseq-mcp`:
-   - `health`
-   - `get_page` on a known daily-driver note
-   - `list_pages` on a namespace or baseline filter already used in daily work
-5. If discovery fails or any `logseq-mcp` tool call fails, stop using `logseq-mcp`, continue with graphthulhu as fallback, and record the failing step before touching `.planning/STATE.md` or `.planning/ROADMAP.md`.
-
-## Reset Rules
-
-- Live write tests must fail before the first mutation if the active graph is not `logseq-test-graph`.
-- Live write tests may mutate only `Phase 04 Write Sandbox`.
-- Re-running the suite resets the sandbox page back to the baseline blocks before destructive assertions begin.

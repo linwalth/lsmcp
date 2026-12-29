@@ -32,9 +32,16 @@ def test_tool_registered(token_env):
         "move_block",
         "delete_page",
         "rename_page",
+        "list_children",
+        "search",
+        "block_insert",
+        "page_set_properties",
+        "block_set_properties",
+        "batch_edit",
     }
     missing = expected.difference(tool_names)
     assert not missing, f"missing tools {sorted(missing)} from: {tool_names}"
+    assert len(tool_names) >= 40, f"expected 40 tools, got {len(tool_names)}"
 
 
 def test_server_branding_name(token_env):

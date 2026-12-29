@@ -32,9 +32,11 @@ def test_pageentity_namespace_ref_coerces_to_string():
     assert page.namespace == ""
 
 
-def test_blockentity_compact_children_stripped():
+def test_blockentity_compact_children_preserved_as_minimal_blocks():
     be = BlockEntity.model_validate({"uuid": "abc", "children": [["uuid", "somevalue"]]})
-    assert be.children == []
+    assert len(be.children) == 1
+    assert be.children[0].uuid == "uuid"
+    assert be.children[0].content == "somevalue"
 
 
 def test_blockentity_full_children_parsed():

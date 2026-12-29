@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import json
+import asyncio
 import os
+import re
 from datetime import UTC, date, datetime, timedelta
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -16,8 +17,8 @@ from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
 from logseq_mcp.client import LogseqClient
+from logseq_mcp.pageutil import resolve_page_name_or_journal_date
 
-REQUIRED_GRAPH_NAME = "logseq-test-graph"
 PARITY_PAGE_NAME = "Phase 04 Parity Fixture"
 SANDBOX_PAGE_NAME = "Phase 04 Write Sandbox"
 SANDBOX_BASELINE_BLOCKS = [
@@ -28,10 +29,7 @@ LIFECYCLE_PAGE_PREFIX = "Phase 05 Lifecycle"
 MOVE_PAGE_PREFIX = "Phase 06 Move"
 JOURNAL_PAGE_TITLE_FORMAT = "yyyy-MM-dd"
 FIXTURE_ROOT = Path(__file__).resolve().parent.parent / "fixtures" / "graph"
-MCP_CONFIG_ENV = "WORKSPACE_MCP_CONFIG"
-MCP_CONFIG_DEFAULT = (Path.home() / "Workspace" / ".mcp.json").resolve()
-GRAPHTHULHU_SERVER_NAME_ENV = "GRAPHTHULHU_MCP_SERVER"
-GRAPHTHULHU_SERVER_NAME_DEFAULT = "graphthulhu"
+RUN_NAMESPACE_PREFIX = "lsmcp-it"
 
 
 @dataclass(frozen=True)
@@ -41,6 +39,7 @@ class IsolatedGraphEnv:
     graph_name: str
     parity_page: str
     sandbox_page: str
+    run_namespace: str
 
 
 @dataclass
@@ -55,105 +54,14 @@ class StdioServerHandle:
         return self.stderr_buffer.read()
 
 
-@dataclass(frozen=True)
-class ExternalMcpServerConfig:
-    command: str
-    args: list[str]
-    env: dict[str, str]
-    cwd: str | Path | None
-
-
 def _require_env(name: str) -> str:
     value = os.environ.get(name, "").strip()
     if not value:
         pytest.fail(
             f"{name} is required for live integration tests. "
-            "Open the isolated Logseq graph first, then export the required environment."
+            "Open a Logseq graph first, then export the required environment."
         )
     return value
-
-
-def _workspace_mcp_config_path() -> Path:
-    configured = os.environ.get(MCP_CONFIG_ENV, "").strip()
-    config_path = Path(configured).expanduser().resolve() if configured else MCP_CONFIG_DEFAULT
-    if not config_path.is_file():
-        pytest.fail(
-            f"Workspace MCP config is required for graphthulhu parity tests. "
-            f"Configured path does not exist: {config_path}"
-        )
-    return config_path
-
-
-def _graphthulhu_server_name() -> str:
-    server_name = os.environ.get(GRAPHTHULHU_SERVER_NAME_ENV, GRAPHTHULHU_SERVER_NAME_DEFAULT).strip()
-    if not server_name:
-        pytest.fail(f"{GRAPHTHULHU_SERVER_NAME_ENV} must be a non-empty MCP server name")
-    return server_name
-
-
-def _normalize_cli_args(args: list[str]) -> list[str]:
-    normalized: list[str] = []
-    expand_next_path = False
-
-    for arg in args:
-        if expand_next_path:
-            normalized.append(str(Path(arg).expanduser()))
-            expand_next_path = False
-            continue
-
-        normalized.append(str(Path(arg).expanduser()) if arg.startswith("~/") else arg)
-        if arg in {"--project"}:
-            expand_next_path = True
-
-    return normalized
-
-
-def _load_external_mcp_server_config(config_path: Path, server_name: str) -> ExternalMcpServerConfig:
-    try:
-        raw = json.loads(config_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        pytest.fail(f"Failed to parse workspace MCP config {config_path}: {exc}")
-
-    if not isinstance(raw, dict):
-        pytest.fail(f"Workspace MCP config must be a JSON object: {config_path}")
-
-    servers = raw.get("mcpServers")
-    if not isinstance(servers, dict):
-        pytest.fail(f"Workspace MCP config must define an mcpServers object: {config_path}")
-
-    config = servers.get(server_name)
-    if not isinstance(config, dict):
-        available = ", ".join(sorted(name for name in servers if isinstance(name, str)))
-        pytest.fail(
-            f"Workspace MCP config {config_path} does not define server '{server_name}'. "
-            f"Available servers: {available or '(none)'}"
-        )
-
-    if not isinstance(config, dict):
-        pytest.fail(f"Graphthulhu server config is invalid in {config_path}")
-
-    command = config.get("command")
-    args = config.get("args", [])
-    env = config.get("env", {})
-    cwd = config.get("cwd")
-
-    if not isinstance(command, str) or not command.strip():
-        pytest.fail(f"Graphthulhu config in {config_path} is missing a valid command")
-    if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
-        pytest.fail(f"Graphthulhu config in {config_path} must define args as a string list")
-    if not isinstance(env, dict) or not all(
-        isinstance(key, str) and isinstance(value, str) for key, value in env.items()
-    ):
-        pytest.fail(f"Graphthulhu config in {config_path} must define env as a string map")
-    if cwd is not None and not isinstance(cwd, str):
-        pytest.fail(f"Graphthulhu config in {config_path} must define cwd as a string path")
-
-    return ExternalMcpServerConfig(
-        command=command,
-        args=_normalize_cli_args(args),
-        env=env,
-        cwd=Path(cwd).expanduser() if cwd else None,
-    )
 
 
 async def _get_graph_name(client: LogseqClient) -> str:
@@ -172,9 +80,8 @@ async def _assert_isolated_graph(client: LogseqClient, settings: IsolatedGraphEn
     graph_name = await _get_graph_name(client)
     if graph_name != settings.graph_name:
         pytest.fail(
-            "Live integration tests are locked to the isolated graph. "
-            f"Expected '{settings.graph_name}', got '{graph_name}'. "
-            "Switch Logseq to the disposable test graph before running any integration selection."
+            "Logseq switched graphs during the integration run: "
+            f"expected '{settings.graph_name}', got '{graph_name}'."
         )
     return graph_name
 
@@ -244,13 +151,108 @@ async def _append_baseline_blocks(client: LogseqClient, page_name: str) -> None:
             pytest.fail(f"Failed to seed sandbox block '{content}' on '{page_name}'")
 
 
+def _make_run_namespace() -> str:
+    stamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
+    return f"{RUN_NAMESPACE_PREFIX}-{stamp}-{uuid4().hex[:8]}"
+
+
+def _parse_fixture_tree(path: Path) -> list[dict]:
+    if not path.is_file():
+        pytest.fail(f"Fixture markdown is missing: {path}")
+
+    roots: list[dict] = []
+    stack: list[tuple[int, dict]] = []
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        if raw_line.startswith("# "):
+            continue
+        match = re.match(r"^( *)- (.*)$", raw_line)
+        if match is None:
+            continue
+        indent = len(match.group(1))
+        content = match.group(2).strip()
+        node = {"content": content, "children": []}
+        while stack and indent <= stack[-1][0]:
+            stack.pop()
+        if stack:
+            stack[-1][1]["children"].append(node)
+        else:
+            roots.append(node)
+        stack.append((indent, node))
+    return roots
+
+
+def _to_batch_node(node: dict) -> dict:
+    batch = {"content": node["content"]}
+    if node.get("children"):
+        batch["children"] = [_to_batch_node(child) for child in node["children"]]
+    return batch
+
+
+async def _append_fixture_nodes(client: LogseqClient, page_name: str, nodes: list[dict]) -> None:
+    for node in nodes:
+        created = await client._call("logseq.Editor.appendBlockInPage", page_name, node["content"], {})
+        if not isinstance(created, dict) or not isinstance(created.get("uuid"), str) or not created["uuid"]:
+            pytest.fail(f"Failed to seed fixture block '{node['content']}' on '{page_name}'")
+        if node.get("children"):
+            batch = [_to_batch_node(child) for child in node["children"]]
+            await client._call("logseq.Editor.insertBatchBlock", created["uuid"], batch, {"sibling": False})
+
+
+async def _assert_run_namespace_absent(client: LogseqClient, namespace: str) -> None:
+    page = await _get_page_or_none(client, namespace)
+    pages = await client._call("logseq.Editor.getPagesFromNamespace", namespace)
+    if page is not None or (isinstance(pages, list) and pages):
+        pytest.fail(f"Test namespace already exists: {namespace}")
+
+
+async def _provision_run_fixtures(client: LogseqClient, settings: IsolatedGraphEnv) -> None:
+    for page_name, fixture_file in (
+        (settings.parity_page, "parity-page.md"),
+        (settings.sandbox_page, "write-sandbox.md"),
+    ):
+        created = await client._call(
+            "logseq.Editor.createPage",
+            page_name,
+            {},
+            {"createFirstBlock": False},
+        )
+        if not isinstance(created, dict):
+            pytest.fail(f"Failed to create fixture page '{page_name}'")
+        await _append_fixture_nodes(
+            client,
+            page_name,
+            _parse_fixture_tree(FIXTURE_ROOT / "pages" / fixture_file),
+        )
+        if await _get_page_or_none(client, page_name) is None:
+            pytest.fail(f"Fixture page did not resolve after provisioning: '{page_name}'")
+
+
+async def _cleanup_run_namespace(client: LogseqClient, namespace: str) -> None:
+    client.invalidate_cache()
+    raw_pages = await client._call("logseq.Editor.getAllPages")
+    pages = raw_pages if isinstance(raw_pages, list) else []
+    prefix = namespace.lower() + "/"
+    targets = [
+        page
+        for page in pages
+        if isinstance(page, dict)
+        and isinstance(page.get("name"), str)
+        and (
+            page["name"].lower() == namespace.lower()
+            or page["name"].lower().startswith(prefix)
+        )
+    ]
+    targets.sort(key=lambda page: len(page["name"]), reverse=True)
+    for page in targets:
+        await client._call("logseq.Editor.deletePage", page["name"])
+
+
 async def _seed_fixture_graph(client: LogseqClient, settings: IsolatedGraphEnv) -> dict[str, str]:
     await _assert_isolated_graph(client, settings)
 
     if await _get_page_or_none(client, settings.parity_page) is None:
         pytest.fail(
-            f"Required parity fixture page '{settings.parity_page}' is missing. "
-            f"Copy the markdown fixtures from {FIXTURE_ROOT} into the isolated graph before running writes."
+            f"Parity fixture page '{settings.parity_page}' is missing from the run namespace."
         )
 
     await _ensure_page(client, settings.sandbox_page)
@@ -319,17 +321,31 @@ async def cleanup_lifecycle_page(client: LogseqClient, page_name: str) -> None:
         pytest.fail(f"Lifecycle page still resolves after cleanup: '{page_name}'")
 
 
-def make_journal_page_name(days_from_today: int = 0) -> str:
+def make_journal_page_name(days_from_today: int = 0, base_offset: int = 0) -> str:
     if not isinstance(days_from_today, int):
         pytest.fail("Journal page day offset must be an integer")
     if JOURNAL_PAGE_TITLE_FORMAT != "yyyy-MM-dd":
         pytest.fail(f"Unsupported journal page title format for tests: {JOURNAL_PAGE_TITLE_FORMAT}")
 
-    return (date.today() + timedelta(days=days_from_today)).isoformat()
+    return (date.today() + timedelta(days=base_offset + days_from_today)).isoformat()
+
+
+def _run_journal_base_offset(isolated_graph_env: IsolatedGraphEnv) -> int:
+    return (int(isolated_graph_env.run_namespace[-4:], 16) % 3000) + 1000
 
 
 async def cleanup_journal_page(client: LogseqClient, page_name: str) -> None:
-    await cleanup_lifecycle_page(client, page_name)
+    for attempt in range(10):
+        if attempt > 0:
+            client.invalidate_cache()
+            await asyncio.sleep(0.15)
+        page = await resolve_page_name_or_journal_date(client, page_name)
+        if page is None:
+            return
+        await client._call("logseq.Editor.deletePage", page.name or page_name)
+    remaining = await resolve_page_name_or_journal_date(client, page_name)
+    if remaining is not None:
+        pytest.fail(f"Journal page could not be deleted: '{page_name}'")
 
 
 def make_move_page_name(label: str) -> str:
@@ -418,29 +434,34 @@ def _build_stdio_env(settings: IsolatedGraphEnv) -> dict[str, str]:
     return env
 
 
-def _build_external_stdio_env(
-    settings: IsolatedGraphEnv,
-    server_env: dict[str, str],
-) -> dict[str, str]:
-    env = _build_stdio_env(settings)
-    env.update(server_env)
-    env["LOGSEQ_API_URL"] = settings.api_url
-    env["LOGSEQ_API_TOKEN"] = settings.token
-    env["LOGSEQ_TEST_GRAPH_NAME"] = settings.graph_name
-    env["LOGSEQ_TEST_PARITY_PAGE"] = settings.parity_page
-    env["LOGSEQ_TEST_SANDBOX_PAGE"] = settings.sandbox_page
-    return env
+@pytest_asyncio.fixture
+async def isolated_graph_env() -> AsyncIterator[IsolatedGraphEnv]:
+    api_url = os.environ.get("LOGSEQ_API_URL", "http://127.0.0.1:12315")
+    token = _require_env("LOGSEQ_API_TOKEN")
 
+    async with LogseqClient() as admin:
+        graph_name = await _get_graph_name(admin)
+        requested_graph = os.environ.get("LOGSEQ_TEST_GRAPH_NAME", "").strip()
+        if requested_graph and requested_graph != graph_name:
+            pytest.fail(
+                f"LOGSEQ_TEST_GRAPH_NAME expects '{requested_graph}', but active Logseq graph is '{graph_name}'."
+            )
 
-@pytest.fixture
-def isolated_graph_env() -> IsolatedGraphEnv:
-    return IsolatedGraphEnv(
-        api_url=os.environ.get("LOGSEQ_API_URL", "http://127.0.0.1:12315"),
-        token=_require_env("LOGSEQ_API_TOKEN"),
-        graph_name=os.environ.get("LOGSEQ_TEST_GRAPH_NAME", REQUIRED_GRAPH_NAME),
-        parity_page=os.environ.get("LOGSEQ_TEST_PARITY_PAGE", PARITY_PAGE_NAME),
-        sandbox_page=os.environ.get("LOGSEQ_TEST_SANDBOX_PAGE", SANDBOX_PAGE_NAME),
-    )
+        run_namespace = _make_run_namespace()
+        await _assert_run_namespace_absent(admin, run_namespace)
+        settings = IsolatedGraphEnv(
+            api_url=api_url,
+            token=token,
+            graph_name=graph_name,
+            parity_page=f"{run_namespace}/{PARITY_PAGE_NAME}",
+            sandbox_page=f"{run_namespace}/{SANDBOX_PAGE_NAME}",
+            run_namespace=run_namespace,
+        )
+        await _provision_run_fixtures(admin, settings)
+        try:
+            yield settings
+        finally:
+            await _cleanup_run_namespace(admin, settings.run_namespace)
 
 
 def _launch_stdio_server(server: StdioServerParameters) -> AsyncIterator[StdioServerHandle]:
@@ -465,22 +486,9 @@ def launch_stdio_server(
     project_root = Path(__file__).resolve().parents[2]
     server = StdioServerParameters(
         command="uv",
-        args=["run", "--project", str(project_root), "lsmcp"],
+        args=["run", "--project", str(project_root), "lsmcp", "--transport", "stdio"],
         env=_build_stdio_env(isolated_graph_env),
         cwd=project_root,
-    )
-    return _launch_stdio_server(server)
-
-
-def launch_external_stdio_server(
-    isolated_graph_env: IsolatedGraphEnv,
-    external_config: ExternalMcpServerConfig,
-) -> AsyncIterator[StdioServerHandle]:
-    server = StdioServerParameters(
-        command=external_config.command,
-        args=external_config.args,
-        env=_build_external_stdio_env(isolated_graph_env, external_config.env),
-        cwd=external_config.cwd,
     )
     return _launch_stdio_server(server)
 
@@ -510,19 +518,6 @@ def mcp_session(isolated_graph_env: IsolatedGraphEnv) -> AsyncIterator[StdioServ
 
 
 @pytest.fixture
-def graphthulhu_mcp_config() -> ExternalMcpServerConfig:
-    return _load_external_mcp_server_config(_workspace_mcp_config_path(), _graphthulhu_server_name())
-
-
-@pytest.fixture
-def graphthulhu_mcp_session(
-    isolated_graph_env: IsolatedGraphEnv,
-    graphthulhu_mcp_config: ExternalMcpServerConfig,
-) -> AsyncIterator[StdioServerHandle]:
-    return launch_external_stdio_server(isolated_graph_env, graphthulhu_mcp_config)
-
-
-@pytest.fixture
 def seed_fixture_graph(
     isolated_graph_env: IsolatedGraphEnv,
 ) -> Callable[[LogseqClient], Awaitable[dict[str, str]]]:
@@ -537,7 +532,8 @@ def lifecycle_page_factory(
     isolated_graph_env: IsolatedGraphEnv,
 ) -> Callable[[str], str]:
     def _runner(label: str, namespace: str | None = None) -> str:
-        page_name = make_lifecycle_page_name(label, namespace)
+        base_name = make_lifecycle_page_name(label, namespace)
+        page_name = f"{isolated_graph_env.run_namespace}/{base_name}"
         if page_name in {isolated_graph_env.parity_page, isolated_graph_env.sandbox_page}:
             pytest.fail(f"Lifecycle page factory produced a reserved fixture page: {page_name}")
         return page_name
@@ -550,7 +546,7 @@ def move_page_factory(
     isolated_graph_env: IsolatedGraphEnv,
 ) -> Callable[[str], str]:
     def _runner(label: str) -> str:
-        page_name = make_move_page_name(label)
+        page_name = f"{isolated_graph_env.run_namespace}/{make_move_page_name(label)}"
         if page_name in {isolated_graph_env.parity_page, isolated_graph_env.sandbox_page}:
             pytest.fail(f"Move page factory produced a reserved fixture page: {page_name}")
         return page_name
@@ -559,17 +555,25 @@ def move_page_factory(
 
 
 @pytest.fixture
-def journal_page_factory() -> Callable[[int], str]:
+def journal_page_factory(
+    isolated_graph_env: IsolatedGraphEnv,
+) -> Callable[[int], str]:
+    base_offset = _run_journal_base_offset(isolated_graph_env)
+
     def _runner(days_from_today: int = 30) -> str:
-        return make_journal_page_name(days_from_today)
+        return make_journal_page_name(days_from_today, base_offset=base_offset)
 
     return _runner
 
 
 @pytest.fixture
-def journal_append_date_factory() -> Callable[[int], str]:
+def journal_append_date_factory(
+    isolated_graph_env: IsolatedGraphEnv,
+) -> Callable[[int], str]:
+    base_offset = _run_journal_base_offset(isolated_graph_env)
+
     def _runner(days_from_today: int = 30) -> str:
-        return make_journal_page_name(days_from_today)
+        return make_journal_page_name(days_from_today, base_offset=base_offset)
 
     return _runner
 
@@ -603,6 +607,19 @@ def cleanup_journal_page_fixture(
     async def _runner(client: LogseqClient, page_name: str) -> None:
         await _assert_isolated_graph(client, isolated_graph_env)
         await cleanup_journal_page(client, page_name)
+
+    return _runner
+
+
+@pytest.fixture
+def assert_journal_page_absent(
+    isolated_graph_env: IsolatedGraphEnv,
+) -> Callable[[LogseqClient, str], Awaitable[None]]:
+    async def _runner(client: LogseqClient, page_name: str) -> None:
+        await _assert_isolated_graph(client, isolated_graph_env)
+        existing = await resolve_page_name_or_journal_date(client, page_name)
+        if existing is not None:
+            pytest.fail(f"Journal page already exists before test; refusing to overwrite: '{page_name}'")
 
     return _runner
 

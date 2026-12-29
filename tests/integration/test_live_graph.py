@@ -5,8 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from logseq_mcp.pageutil import journal_day_number, resolve_page_name_or_journal_date
 from logseq_mcp.server import AppContext
-from logseq_mcp.tools.core import health
+from logseq_mcp.tools.core import get_page, health
 from logseq_mcp.tools.write import (
     block_append,
     block_delete,
@@ -21,6 +22,37 @@ from logseq_mcp.tools.write import (
 from tests.integration.conftest import LIFECYCLE_PAGE_PREFIX, SANDBOX_BASELINE_BLOCKS, find_block_by_content
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
+
+EXPECTED_PARITY_TREE = [
+    (
+        "Alpha root",
+        [
+            ("Alpha child 1", [("Alpha grandchild 1", []), ("Alpha grandchild 2", [])]),
+            ("Alpha child 2", []),
+        ],
+    ),
+    (
+        "Beta root",
+        [
+            ("Beta child", [("Beta grandchild", [("Beta great-grandchild", [])])]),
+        ],
+    ),
+    (
+        "Gamma root",
+        [
+            ("Gamma child 1", []),
+            ("Gamma child 2", [("Gamma grandchild", [])]),
+        ],
+    ),
+]
+
+
+def _content_tree(blocks: list[dict]):
+    return [
+        (block.get("content"), _content_tree(block.get("children", [])))
+        for block in blocks
+        if isinstance(block, dict)
+    ]
 
 
 def _make_ctx(client) -> SimpleNamespace:
@@ -96,6 +128,19 @@ async def test_fixture_pages_are_present_before_mutation(
         assert find_block_by_content(sandbox_blocks, baseline) is not None
 
 
+async def test_parity_fixture_nesting_is_preserved(
+    live_client,
+    isolated_graph_env,
+    assert_isolated_graph,
+):
+    await assert_isolated_graph(live_client)
+
+    payload = json.loads(
+        await get_page(_make_ctx(live_client), isolated_graph_env.parity_page)
+    )
+    assert _content_tree(payload["blocks"]) == EXPECTED_PARITY_TREE
+
+
 async def test_write_tools_use_sandbox_page_only(
     live_client,
     isolated_graph_env,
@@ -116,6 +161,7 @@ async def test_write_tools_use_sandbox_page_only(
                     "children": [{"content": "Phase 04 sandbox child"}],
                 }
             ],
+            return_blocks=True,
         )
     )
 
@@ -134,10 +180,8 @@ async def test_write_tools_use_sandbox_page_only(
             "Phase 04 sandbox root updated",
         )
     )
-    assert updated == {
-        "uuid": sandbox_root["uuid"],
-        "content": "Phase 04 sandbox root updated",
-    }
+    assert updated["uuid"] == sandbox_root["uuid"]
+    assert updated["content"] == "Phase 04 sandbox root updated"
 
     deleted = json.loads(await block_delete(_make_ctx(live_client), sandbox_root["uuid"]))
     assert deleted == {"ok": True, "uuid": sandbox_root["uuid"]}
@@ -170,7 +214,7 @@ async def test_delete_page_uses_disposable_target(
 
     try:
         assert page_name not in {fixture_pages["parity_page"], fixture_pages["sandbox_page"]}
-        assert page_name.startswith(LIFECYCLE_PAGE_PREFIX)
+        assert page_name.rsplit("/", 1)[-1].startswith(LIFECYCLE_PAGE_PREFIX)
 
         await ensure_lifecycle_page_fixture(
             live_client,
@@ -438,26 +482,29 @@ async def test_journal_today_creates_missing_journal_page(
     assert_isolated_graph,
     journal_page_factory,
     cleanup_journal_page_fixture,
+    assert_journal_page_absent,
     monkeypatch,
 ):
     await assert_isolated_graph(live_client)
     page_name = journal_page_factory()
     monkeypatch.setenv("LOGSEQ_MCP_TEST_TODAY", page_name)
 
-    await cleanup_journal_page_fixture(live_client, page_name)
+    await assert_journal_page_absent(live_client, page_name)
 
     try:
         payload = json.loads(await journal_today(_make_ctx(live_client)))
-        readback_page = await live_client._call("logseq.Editor.getPage", page_name)
+        readback_page = await resolve_page_name_or_journal_date(live_client, page_name)
+        expected_day = journal_day_number(page_name)
 
         assert payload["created"] is True
-        assert payload["page"]["name"] == page_name
         assert payload["page"]["journal"] is True
+        assert payload["page"]["journal_day"] == expected_day
+        assert payload["page"]["name"]
         assert payload["block_count"] == 0
         assert payload["blocks"] == []
-        assert isinstance(readback_page, dict)
-        assert readback_page.get("name") == page_name
-        assert readback_page.get("journal?") is True
+        assert readback_page is not None
+        assert readback_page.journal is True
+        assert readback_page.journal_day == expected_day
     finally:
         await cleanup_journal_page_fixture(live_client, page_name)
 
@@ -467,10 +514,11 @@ async def test_journal_append_preserves_nested_blocks_for_date(
     assert_isolated_graph,
     journal_append_date_factory,
     cleanup_journal_page_fixture,
+    assert_journal_page_absent,
 ):
     await assert_isolated_graph(live_client)
     page_name = journal_append_date_factory(31)
-    await cleanup_journal_page_fixture(live_client, page_name)
+    await assert_journal_page_absent(live_client, page_name)
 
     try:
         payload = json.loads(
@@ -488,17 +536,20 @@ async def test_journal_append_preserves_nested_blocks_for_date(
                         ],
                     }
                 ],
+                return_blocks=True,
             )
         )
-        readback_page = await live_client._call("logseq.Editor.getPage", page_name)
-        readback_blocks = await live_client._call("logseq.Editor.getPageBlocksTree", page_name)
+        readback_page = await resolve_page_name_or_journal_date(live_client, page_name)
+        assert readback_page is not None
+        readback_blocks = await live_client._call(
+            "logseq.Editor.getPageBlocksTree", readback_page.name or page_name
+        )
 
         assert payload["page"] == page_name
         assert payload["appended"] == 3
         assert payload["block_count"] == 3
-        assert isinstance(readback_page, dict)
-        assert readback_page.get("name") == page_name
-        assert readback_page.get("journal?") is True
+        assert readback_page.journal is True
+        assert readback_page.journal_day == journal_day_number(page_name)
         assert isinstance(readback_blocks, list)
 
         root = find_block_by_content(payload["blocks"], "Phase 06 journal root")
@@ -522,6 +573,7 @@ async def test_journal_range_returns_inclusive_existing_entries_only(
     assert_isolated_graph,
     journal_append_date_factory,
     cleanup_journal_page_fixture,
+    assert_journal_page_absent,
 ):
     """Live: journal_range returns only existing journal pages in the requested inclusive window."""
     await assert_isolated_graph(live_client)
@@ -531,8 +583,8 @@ async def test_journal_range_returns_inclusive_existing_entries_only(
     end_page = journal_append_date_factory(411)
 
     # +411 day is inside the range; +409 day is outside (not seeded, not returned)
-    await cleanup_journal_page_fixture(live_client, start_page)
-    await cleanup_journal_page_fixture(live_client, end_page)
+    await assert_journal_page_absent(live_client, start_page)
+    await assert_journal_page_absent(live_client, end_page)
 
     try:
         # Seed start_page only — end_page intentionally absent to verify sparse skip
@@ -554,8 +606,9 @@ async def test_journal_range_returns_inclusive_existing_entries_only(
         assert len(result["entries"]) == 1
 
         entry = result["entries"][0]
-        assert entry["page"]["name"] == start_page
+        assert entry["page"]["name"]
         assert entry["page"]["journal"] is True
+        assert entry["page"]["journal_day"] == journal_day_number(start_page)
         assert entry["block_count"] >= 1
         assert find_block_by_content(entry["blocks"], "Phase 07 range start block") is not None
     finally:

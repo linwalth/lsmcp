@@ -68,13 +68,7 @@ async def test_page_create_with_properties_and_initial_blocks(token_env):
         if method == "logseq.Editor.insertBatchBlock":
             return []
         if method == "logseq.Editor.getPage":
-            return {
-                "id": 1,
-                "uuid": "page-uuid",
-                "name": page_name,
-                "original-name": page_name,
-                "properties": page_properties,
-            }
+            return None
         if method == "logseq.Editor.getPageBlocksTree":
             return [
                 {"id": 10, "uuid": "root-1", "content": "root 1", "children": []},
@@ -97,23 +91,26 @@ async def test_page_create_with_properties_and_initial_blocks(token_env):
         name=page_name,
         properties=page_properties,
         blocks=initial_blocks,
+        return_blocks=True,
     )
     data = json.loads(result)
 
-    assert calls[0] == (
+    assert calls[0][0] == "logseq.Editor.getPage"
+    assert calls[1] == (
         "logseq.Editor.createPage",
         (page_name, page_properties, {"createFirstBlock": False}),
     )
     # Mixed-case name triggers the display-name fix: rename to itself
-    assert calls[1] == (
+    assert calls[2] == (
         "logseq.Editor.renamePage",
         (page_name, page_name),
     )
-    assert [method for method, _ in calls[2:4]] == [
+    assert [method for method, _ in calls[3:5]] == [
         "logseq.Editor.appendBlockInPage",
         "logseq.Editor.insertBatchBlock",
     ]
     assert data["page"]["properties"] == page_properties
+    assert data["new_uuids"] == ["root-1", "root-2", "child-1"]
     assert _flatten_block_values(data["blocks"], "content") == ["root 1", "root 2", "child"]
 
 
@@ -135,6 +132,9 @@ async def test_block_append_accepts_strings_and_nested_objects(token_env):
         if method == "logseq.Editor.insertBatchBlock":
             return []
         if method == "logseq.Editor.getPageBlocksTree":
+            prior = sum(1 for m, _ in calls[:-1] if m == "logseq.Editor.getPageBlocksTree")
+            if prior == 0:
+                return []
             return [
                 {"id": 10, "uuid": "uuid-root-1", "content": "root 1", "children": []},
                 {
@@ -151,7 +151,7 @@ async def test_block_append_accepts_strings_and_nested_objects(token_env):
     client._call = fake_call
     mock_ctx = _make_ctx(client)
 
-    result = await block_append(mock_ctx, page="Project Alpha", blocks=payload)
+    result = await block_append(mock_ctx, page="Project Alpha", blocks=payload, return_blocks=True)
     data = json.loads(result)
 
     append_calls = [call for call in calls if call[0] == "logseq.Editor.appendBlockInPage"]
@@ -164,6 +164,7 @@ async def test_block_append_accepts_strings_and_nested_objects(token_env):
     assert data["page"] == "Project Alpha"
     assert data["appended"] == 3
     assert data["block_count"] == 3
+    assert data["new_uuids"] == ["uuid-root-1", "uuid-root-2", "uuid-child-1"]
     assert _flatten_block_values(data["blocks"], "content") == ["root 1", "root 2", "child"]
 
 
@@ -185,6 +186,9 @@ async def test_block_append_preserves_requested_hierarchy_and_order(token_env):
         if method == "logseq.Editor.insertBatchBlock":
             return []
         if method == "logseq.Editor.getPageBlocksTree":
+            prior = sum(1 for m, _ in calls[:-1] if m == "logseq.Editor.getPageBlocksTree")
+            if prior == 0:
+                return []
             return [
                 {
                     "id": 10,
@@ -203,19 +207,20 @@ async def test_block_append_preserves_requested_hierarchy_and_order(token_env):
     client._call = fake_call
     mock_ctx = _make_ctx(client)
 
-    result = await block_append(mock_ctx, page="Project Alpha", blocks=payload)
+    result = await block_append(mock_ctx, page="Project Alpha", blocks=payload, return_blocks=True)
     data = json.loads(result)
 
-    assert [method for method, _ in calls[1:5]] == [
+    assert [method for method, _ in calls[1:6]] == [
+        "logseq.Editor.getPageBlocksTree",
         "logseq.Editor.appendBlockInPage",
         "logseq.Editor.insertBatchBlock",
         "logseq.Editor.insertBatchBlock",
         "logseq.Editor.getPageBlocksTree",
     ]
-    assert calls[2][1][0] == "uuid-parent-a"
-    assert calls[2][1][2] == {"sibling": False}
     assert calls[3][1][0] == "uuid-parent-a"
-    assert calls[3][1][2] == {"sibling": True}
+    assert calls[3][1][2] == {"sibling": False}
+    assert calls[4][1][0] == "uuid-parent-a"
+    assert calls[4][1][2] == {"sibling": True}
     assert data["appended"] == 4
     assert data["block_count"] == 4
     assert [block["content"] for block in data["blocks"]] == ["parent a", "parent b"]
@@ -247,6 +252,8 @@ async def test_journal_append_accepts_strings_and_nested_objects(token_env):
                 "original-name": "2026-04-11",
                 "journal?": True,
             }
+        if method == "logseq.Editor.createJournalPage":
+            return {"uuid": "journal-page-uuid", "name": "2026-04-11", "journal?": True}
         if method == "logseq.Editor.createPage":
             return {"uuid": "journal-page-uuid", "name": "2026-04-11", "journal?": True}
         if method == "logseq.Editor.appendBlockInPage":
@@ -254,6 +261,9 @@ async def test_journal_append_accepts_strings_and_nested_objects(token_env):
         if method == "logseq.Editor.insertBatchBlock":
             return []
         if method == "logseq.Editor.getPageBlocksTree":
+            prior = sum(1 for m, _ in calls[:-1] if m == "logseq.Editor.getPageBlocksTree")
+            if prior == 0:
+                return []
             return [
                 {"id": 10, "uuid": "journal-root-1", "content": "journal root 1", "children": []},
                 {
@@ -272,24 +282,26 @@ async def test_journal_append_accepts_strings_and_nested_objects(token_env):
     client._call = fake_call
     mock_ctx = _make_ctx(client)
 
-    result = await journal_append(mock_ctx, date="2026-04-11", blocks=payload)
+    result = await journal_append(mock_ctx, date="2026-04-11", blocks=payload, return_blocks=True)
     data = json.loads(result)
 
     assert [method for method, _ in calls] == [
         "logseq.Editor.getPage",
-        "logseq.Editor.createPage",
+        "logseq.Editor.getAllPages",
+        "logseq.Editor.createJournalPage",
         "logseq.Editor.getPageBlocksTree",
         "logseq.Editor.appendBlockInPage",
         "logseq.Editor.insertBatchBlock",
         "logseq.Editor.getPageBlocksTree",
     ]
-    assert calls[1] == (
-        "logseq.Editor.createPage",
-        ("2026-04-11", {}, {"createFirstBlock": False}),
+    assert calls[2] == (
+        "logseq.Editor.createJournalPage",
+        ("2026-04-11",),
     )
     assert data["page"] == "2026-04-11"
     assert data["appended"] == 3
     assert data["block_count"] == 3
+    assert data["new_uuids"] == ["journal-root-1", "journal-root-2", "journal-child-1"]
     assert _flatten_block_values(data["blocks"], "content") == [
         "journal root 1",
         "journal root 2",
@@ -321,6 +333,9 @@ async def test_journal_append_preserves_requested_hierarchy_and_order(token_env)
         if method == "logseq.Editor.insertBatchBlock":
             return []
         if method == "logseq.Editor.getPageBlocksTree":
+            prior = sum(1 for m, _ in calls[:-1] if m == "logseq.Editor.getPageBlocksTree")
+            if prior == 0:
+                return []
             return [
                 {
                     "id": 21,
@@ -339,7 +354,7 @@ async def test_journal_append_preserves_requested_hierarchy_and_order(token_env)
     client._call = fake_call
     mock_ctx = _make_ctx(client)
 
-    result = await journal_append(mock_ctx, date="2026-04-12", blocks=payload)
+    result = await journal_append(mock_ctx, date="2026-04-12", blocks=payload, return_blocks=True)
     data = json.loads(result)
 
     assert [method for method, _ in calls] == [
@@ -377,6 +392,9 @@ async def test_block_prepend_uses_prepend_api_and_returns_prepended_count(token_
         if method == "logseq.Editor.insertBatchBlock":
             return []
         if method == "logseq.Editor.getPageBlocksTree":
+            prior = sum(1 for m, _ in calls[:-1] if m == "logseq.Editor.getPageBlocksTree")
+            if prior == 0:
+                return []
             return [
                 {"id": 10, "uuid": "uuid-root-1", "content": "root 1", "children": []},
                 {
@@ -393,7 +411,7 @@ async def test_block_prepend_uses_prepend_api_and_returns_prepended_count(token_
     client._call = fake_call
     mock_ctx = _make_ctx(client)
 
-    result = await block_prepend(mock_ctx, page="Project Alpha", blocks=payload)
+    result = await block_prepend(mock_ctx, page="Project Alpha", blocks=payload, return_blocks=True)
     data = json.loads(result)
 
     prepend_calls = [call for call in calls if call[0] == "logseq.Editor.prependBlockInPage"]
@@ -406,6 +424,7 @@ async def test_block_prepend_uses_prepend_api_and_returns_prepended_count(token_
     assert data["page"] == "Project Alpha"
     assert data["prepended"] == 3
     assert data["block_count"] == 3
+    assert data["new_uuids"] == ["uuid-root-1", "uuid-root-2", "uuid-child-1"]
     assert _flatten_block_values(data["blocks"], "content") == ["root 1", "root 2", "child"]
 
 
@@ -427,6 +446,9 @@ async def test_block_prepend_preserves_hierarchy_with_children_batch(token_env):
         if method == "logseq.Editor.insertBatchBlock":
             return []
         if method == "logseq.Editor.getPageBlocksTree":
+            prior = sum(1 for m, _ in calls[:-1] if m == "logseq.Editor.getPageBlocksTree")
+            if prior == 0:
+                return []
             return [
                 {
                     "id": 10,
@@ -445,19 +467,20 @@ async def test_block_prepend_preserves_hierarchy_with_children_batch(token_env):
     client._call = fake_call
     mock_ctx = _make_ctx(client)
 
-    result = await block_prepend(mock_ctx, page="Project Alpha", blocks=payload)
+    result = await block_prepend(mock_ctx, page="Project Alpha", blocks=payload, return_blocks=True)
     data = json.loads(result)
 
-    assert [method for method, _ in calls[1:5]] == [
+    assert [method for method, _ in calls[1:6]] == [
+        "logseq.Editor.getPageBlocksTree",
         "logseq.Editor.prependBlockInPage",
         "logseq.Editor.insertBatchBlock",
         "logseq.Editor.insertBatchBlock",
         "logseq.Editor.getPageBlocksTree",
     ]
-    assert calls[2][1][0] == "uuid-parent-a"
-    assert calls[2][1][2] == {"sibling": False}
     assert calls[3][1][0] == "uuid-parent-a"
-    assert calls[3][1][2] == {"sibling": True}
+    assert calls[3][1][2] == {"sibling": False}
+    assert calls[4][1][0] == "uuid-parent-a"
+    assert calls[4][1][2] == {"sibling": True}
     assert data["prepended"] == 4
     assert [block["content"] for block in data["blocks"]] == ["parent a", "parent b"]
     assert [child["content"] for child in data["blocks"][0]["children"]] == ["child a1", "child a2"]
@@ -601,7 +624,16 @@ async def test_block_update_unchanged_readback_logs_warning_but_returns_actual(t
     result = await block_update(mock_ctx, uuid="block-uuid", content="new content")
     data = json.loads(result)
 
-    assert data == {"uuid": "block-uuid", "content": "old content"}
+    assert data["uuid"] == "block-uuid"
+    assert data["content"] == "old content"
+    assert "warning" in data
+
+
+async def test_leading_string_children_are_normalized_as_blocks(token_env):
+    from logseq_mcp.tools.write import _normalize_blocks
+
+    normalized = _normalize_blocks([{"content": "root", "children": ["child string"]}])
+    assert normalized[0].children[0].content == "child string"
 
 
 async def test_invalid_nested_payload_fails_before_first_write(token_env):
@@ -614,7 +646,7 @@ async def test_invalid_nested_payload_fails_before_first_write(token_env):
         await block_append(
             mock_ctx,
             page="Project Alpha",
-            blocks=[{"content": "root", "children": ["invalid-child"]}],
+            blocks=[{"content": "root", "children": [123]}],
         )
 
     client._call.assert_not_called()
@@ -642,7 +674,7 @@ async def test_journal_append_invalid_nested_payload_fails_before_first_write(to
         await journal_append(
             mock_ctx,
             date="2026-04-13",
-            blocks=[{"content": "root", "children": ["invalid-child"]}],
+            blocks=[{"content": "root", "children": [123]}],
         )
 
     client._call.assert_not_called()
@@ -1275,6 +1307,15 @@ async def test_journal_today_creates_missing_page_and_reads_back_journal_payload
         calls.append((method, args))
         if method == "logseq.Editor.getPage":
             return None
+        if method == "logseq.Editor.createJournalPage":
+            return {
+                "id": 30,
+                "uuid": "journal-page-uuid",
+                "name": "2026-03-12",
+                "original-name": "2026-03-12",
+                "journal?": True,
+                "journal-day": 20260312,
+            }
         if method == "logseq.Editor.createPage":
             return {
                 "id": 30,
@@ -1297,12 +1338,13 @@ async def test_journal_today_creates_missing_page_and_reads_back_journal_payload
 
     assert [method for method, _ in calls] == [
         "logseq.Editor.getPage",
-        "logseq.Editor.createPage",
+        "logseq.Editor.getAllPages",
+        "logseq.Editor.createJournalPage",
         "logseq.Editor.getPageBlocksTree",
     ]
-    assert calls[1] == (
-        "logseq.Editor.createPage",
-        ("2026-03-12", {}, {"createFirstBlock": False}),
+    assert calls[2] == (
+        "logseq.Editor.createJournalPage",
+        ("2026-03-12",),
     )
     assert payload == {
         "page": {
@@ -1535,3 +1577,188 @@ async def test_journal_range_does_not_call_get_all_pages(token_env):
     result = json.loads(await journal_range(mock_ctx, start_date="2030-10-01", end_date="2030-10-02"))
 
     assert result["entry_count"] == 2
+
+
+async def test_block_append_is_slim_by_default_and_coerces_json_string(token_env):
+    from logseq_mcp.tools.write import block_append
+
+    calls = []
+
+    async def fake_call(method, *args):
+        calls.append((method, args))
+        if method == "logseq.Editor.getPage":
+            return {"id": 1, "uuid": "page-uuid", "name": "Project Alpha", "original-name": "Project Alpha"}
+        if method == "logseq.Editor.appendBlockInPage":
+            return {"uuid": "new-uuid"}
+        if method == "logseq.Editor.insertBatchBlock":
+            return []
+        if method == "logseq.Editor.getPageBlocksTree":
+            prior = sum(1 for m, _ in calls[:-1] if m == "logseq.Editor.getPageBlocksTree")
+            if prior == 0:
+                return [{"id": 1, "uuid": "existing", "content": "old", "children": []}]
+            return [
+                {"id": 1, "uuid": "existing", "content": "old", "children": []},
+                {"id": 2, "uuid": "new-uuid", "content": "new", "children": []},
+            ]
+        return None
+
+    client = AsyncMock()
+    client._call = fake_call
+    mock_ctx = _make_ctx(client)
+
+    data = json.loads(await block_append(mock_ctx, page="Project Alpha", blocks='[{"content": "new"}]'))
+
+    assert "blocks" not in data
+    assert data["appended"] == 1
+    assert data["new_uuids"] == ["new-uuid"]
+    assert data["block_count"] == 2
+    append_call = [call for call in calls if call[0] == "logseq.Editor.appendBlockInPage"][0]
+    assert append_call[1][1] == "new"
+
+
+async def test_page_create_rejects_existing_page_and_returns_slim_payload(token_env):
+    from logseq_mcp.tools.write import page_create
+
+    async def existing_call(method, *args):
+        if method == "logseq.Editor.getPage":
+            return {"id": 1, "uuid": "p", "name": "existing", "original-name": "Existing"}
+        raise AssertionError(method)
+
+    client = AsyncMock()
+    client._call = existing_call
+    mock_ctx = _make_ctx(client)
+    with pytest.raises(McpError, match="page already exists"):
+        await page_create(mock_ctx, name="Existing")
+
+    calls = []
+
+    async def fake_call(method, *args):
+        calls.append((method, args))
+        if method == "logseq.Editor.getPage":
+            return None
+        if method == "logseq.Editor.createPage":
+            return {"id": 2, "uuid": "p2", "name": "new page", "original-name": "New Page", "properties": {"a": 1}}
+        if method == "logseq.Editor.appendBlockInPage":
+            return {"uuid": "b1"}
+        if method == "logseq.Editor.insertBatchBlock":
+            return []
+        if method == "logseq.Editor.getPageBlocksTree":
+            return [{"id": 3, "uuid": "b1", "content": "hello", "children": []}]
+        return None
+
+    client = AsyncMock()
+    client._call = fake_call
+    mock_ctx = _make_ctx(client)
+    data = json.loads(await page_create(mock_ctx, name="new page", properties='{"a": 1}', blocks="hello"))
+    assert "blocks" not in data
+    assert data["new_uuids"] == ["b1"]
+    assert data["block_count"] == 1
+    create_call = [c for c in calls if c[0] == "logseq.Editor.createPage"][0]
+    assert create_call[1][1] == {"a": 1}
+
+
+async def test_block_insert_before_after_child(token_env):
+    from logseq_mcp.tools.write import block_insert
+
+    for position, expected_opts in [
+        ("before", {"sibling": True, "before": True}),
+        ("after", {"sibling": True}),
+        ("child", {"sibling": False}),
+    ]:
+        calls = []
+
+        async def fake_call(method, *args):
+            calls.append((method, args))
+            if method == "logseq.Editor.getBlock":
+                return {"id": 1, "uuid": "target", "content": "t", "page": {"id": 9, "name": "Page"}, "children": []}
+            if method == "logseq.Editor.getPageBlocksTree":
+                prior = sum(1 for m, _ in calls[:-1] if m == "logseq.Editor.getPageBlocksTree")
+                if prior == 0:
+                    return [{"id": 1, "uuid": "target", "content": "t", "children": []}]
+                return [
+                    {"id": 1, "uuid": "target", "content": "t", "children": []},
+                    {"id": 2, "uuid": "new", "content": "n", "children": []},
+                ]
+            if method == "logseq.Editor.insertBatchBlock":
+                return []
+            return None
+
+        client = AsyncMock()
+        client._call = fake_call
+        mock_ctx = _make_ctx(client)
+        data = json.loads(await block_insert(mock_ctx, target_uuid="target", position=position, blocks="n"))
+        assert data["ok"] is True
+        assert data["inserted"] == 1
+        assert data["new_uuids"] == ["new"]
+        insert_call = [c for c in calls if c[0] == "logseq.Editor.insertBatchBlock"][0]
+        assert insert_call[1][2] == expected_opts
+
+
+async def test_set_page_and_block_properties(token_env):
+    from logseq_mcp.tools.write import block_set_properties, page_set_properties
+
+    calls = []
+
+    async def fake_call(method, *args):
+        calls.append((method, args))
+        if method == "logseq.Editor.getPage":
+            return {"id": 1, "uuid": "page-uuid", "name": "Page", "original-name": "Page"}
+        if method == "logseq.Editor.getBlock":
+            return {"id": 2, "uuid": "block-uuid", "content": "b", "children": []}
+        if method == "logseq.Editor.getPageProperties":
+            return {"status": "done"}
+        if method == "logseq.Editor.getBlockProperties":
+            return {"kind": "task"}
+        return None
+
+    client = AsyncMock()
+    client._call = fake_call
+    mock_ctx = _make_ctx(client)
+
+    page_out = json.loads(await page_set_properties(mock_ctx, page="Page", properties='{"status": "done"}'))
+    assert page_out == {"ok": True, "page": "Page", "set": ["status"], "properties": {"status": "done"}}
+    assert ("logseq.Editor.upsertBlockProperty", ("page-uuid", "status", "done")) in calls
+
+    calls.clear()
+    block_out = json.loads(
+        await block_set_properties(mock_ctx, uuid="block-uuid", properties={"kind": "task"}, remove=["old"])
+    )
+    assert block_out["set"] == ["kind"]
+    assert block_out["removed"] == ["old"]
+    assert block_out["properties"] == {"kind": "task"}
+    assert ("logseq.Editor.removeBlockProperty", ("block-uuid", "old")) in calls
+
+
+async def test_batch_edit_collects_success_and_failure(token_env):
+    from logseq_mcp.tools.write import batch_edit
+
+    calls = []
+
+    async def fake_call(method, *args):
+        calls.append((method, args))
+        if method == "logseq.Editor.getBlock":
+            return {"id": 2, "uuid": "block-uuid", "content": "b", "children": []}
+        return None
+
+    client = AsyncMock()
+    client._call = fake_call
+    mock_ctx = _make_ctx(client)
+
+    data = json.loads(
+        await batch_edit(
+            mock_ctx,
+            ops=[
+                {"op": "update", "uuid": "block-uuid", "content": "new"},
+                {"op": "bogus"},
+            ],
+        )
+    )
+    assert data["ok"] is False
+    assert data["failed"] == 1
+    assert data["results"][0] == {"index": 0, "op": "update", "ok": True, "uuid": "block-uuid"}
+    assert data["results"][1]["ok"] is False
+    assert "unsupported op" in data["results"][1]["error"]
+    assert ("logseq.Editor.updateBlock", ("block-uuid", "new")) in calls
+
+    with pytest.raises(McpError, match="non-empty array"):
+        await batch_edit(mock_ctx, ops=[])

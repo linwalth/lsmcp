@@ -47,6 +47,16 @@ def _load_cached_token() -> str | None:
         return None
 
 
+def _port_value(value: str) -> int:
+    try:
+        port = int(value)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError("--port must be an integer between 0 and 65535") from exc
+    if port < 0 or port > 65535:
+        raise argparse.ArgumentTypeError("--port must be an integer between 0 and 65535")
+    return port
+
+
 def _build_parser(prog: str = "lsmcp") -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=prog,
@@ -79,8 +89,8 @@ def _build_parser(prog: str = "lsmcp") -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--port",
-        type=int,
-        default=int(os.environ.get("MCP_PORT", "8765")),
+        type=_port_value,
+        default=os.environ.get("MCP_PORT", "8765"),
         help="Bind port for http/sse transports (default: 8765, or MCP_PORT env).",
     )
     return parser
@@ -128,6 +138,18 @@ def main() -> None:
     # host/port only matter for non-stdio transports, but setting them is harmless.
     mcp.settings.host = args.host
     mcp.settings.port = args.port
+
+    if transport != "stdio" and os.environ.get("LSMCP_PARENT_WATCH"):
+        import threading
+
+        def _watch_parent() -> None:
+            try:
+                sys.stdin.read()
+            except Exception:
+                pass
+            os._exit(0)
+
+        threading.Thread(target=_watch_parent, daemon=True).start()
 
     try:
         mcp.run(transport=transport)
